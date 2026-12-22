@@ -1,22 +1,426 @@
 // ==UserScript==
 // @name         MAX Blinder
 // @namespace    http://tampermonkey.net/
-// @version      2.03
+// @version      2.04
 // @description  Ограничение отслеживания web-версии мессенджера MAX (Макс) + скрытие статусов «Печатает» и «Прочитано»
 // @author       Echo91
 // @match        https://*.max.ru/*
+// @match        https://maxchannels-bot.cdn-vk.ru/*
 // @license      MIT
 // @run-at       document-start
 // @inject-into  page
 // @sandbox      JavaScript
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_addValueChangeListener
 // @downloadURL https://update.greasyfork.org/scripts/570049/MAX%20Blinder.user.js
 // @updateURL https://update.greasyfork.org/scripts/570049/MAX%20Blinder.meta.js
 // ==/UserScript==
 
 (function() {
     'use strict';
+    // ====================== ЗАЩИТА CHANNELS IFRAME ======================
+    const IS_CHANNELS_IFRAME =
+        location.hostname === 'maxchannels-bot.cdn-vk.ru';
+
+    if (IS_CHANNELS_IFRAME) {
+        // BLOCK_VPN_DETECTION синхронизируется из основного окна через
+        // хранилище userscript. Слушатель ставится до первого чтения,
+        // чтобы не пропустить запись, сделанную родителем позже.
+        let channelsVpnDetection = true;
+
+        function normalizeVpnDetection(value) {
+            if (typeof value === 'boolean') return value;
+            if (value === 'true') return true;
+            if (value === 'false') return false;
+            return true;
+        }
+
+        try {
+            if (typeof GM_addValueChangeListener === 'function') {
+                GM_addValueChangeListener(
+                    'pm_block_vpn_detection',
+                    function (key, oldValue, newValue) {
+                        channelsVpnDetection = normalizeVpnDetection(newValue);
+                    }
+                );
+            }
+            channelsVpnDetection = normalizeVpnDetection(
+                GM_getValue('pm_block_vpn_detection', true)
+            );
+        } catch (e) {
+            channelsVpnDetection = true;
+        }
+
+        const CHANNELS_BLOCK_DOMAINS = [
+            'api.ipify.org', 'api64.ipify.org', 'ifconfig.me',
+            'ident.me', 'checkip.amazonaws.com', 'ip.mail.ru',
+            '2ip.ru', 'ipinfo.io', 'ip-api.com', 'myexternalip.com',
+            'icanhazip.com', 'jsonip.com', 'wtfismyip.com',
+            'ifconfig.co', 'api.ipapi.is', 'iplocate.io',
+            'ip.sb', 'whoer.net',
+            'apptracer.ru', 'mytopf.com',
+            'adjust.com', 'adjust.cn', 'adjust.world', 'adjust.net.in',
+            'api2.amplitude.com', 'api.eu.amplitude.com',
+            'sr-client-cfg.amplitude.com',
+            'sr-client-cfg.eu.amplitude.com',
+            'api-sr.amplitude.com', 'api-sr.eu.amplitude.com',
+            'api-secure.amplitude.com',
+            'doubleclick.net', 'google-analytics.com',
+            'top-fwz1.mail.ru', 'counter.yadro.ru', 'data.mail.ru',
+            'fb.do', 'tracker-api.vk-analytics.ru', 'appsflyer.com',
+            'stats.max.ru', 'telemetry.max.ru', 'collect.max.ru',
+            'sphere.avantelecom.ru', 'log-api.max.ru',
+            'error-report.max.ru', 'notify-stat.max.ru',
+            'my.tracker.mail.ru',
+            'firebaseinstallations.googleapis.com',
+            'firebase-settings.crashlytics.com',
+            'firebaselogging.googleapis.com',
+            'firebaselogging-pa.googleapis.com',
+            'app-measurement.com', 'firebase.googleapis.com',
+            'crashlytics.com', 'googletagmanager.com',
+            'trace-flow.ru',
+            '155.212.204.143', '155.212.204.78',
+            '155.212.204.193', '95.161.225.253'
+        ];
+
+        const CHANNELS_PROBING_DOMAINS = [
+            't.me', 'telegram.org', 'whatsapp.com',
+            'gosuslugi.ru', 'main.telegram.org',
+            'mmg.whatsapp.net', 'gstatic.com',
+            'calls.okcdn.ru', 'mtalk.google.com',
+            'ipv4-internet.yandex.net',
+            'ipv6-internet.yandex.net',
+            'pushtrs.push.hicloud.com',
+            'pushtrs1.push.hicloud.com',
+            'token-drcn.push.dbankcloud.com'
+        ];
+
+        const CHANNELS_TELEMETRY_KEYWORDS = [
+            '"events":', '"host_reachability":',
+            '"telemetry":', '"metrics":', '"analytics":',
+            '"crash":', '"perf":', '"permission":',
+            '"permission_status":', '"ptype":', '"pstatus":'
+        ];
+
+        function channelsGetUrl(input) {
+            if (typeof input === 'string') return input;
+            if (input && typeof input.url === 'string') return input.url;
+            if (input && typeof input.href === 'string') return input.href;
+            return '';
+        }
+
+        function channelsCheckUrl(url) {
+            if (!url) return null;
+
+            let parsed;
+
+            try {
+                parsed = new URL(url, location.href);
+            } catch (e) {
+                return null;
+            }
+
+            const hostname = parsed.hostname.toLowerCase();
+            const pathname = parsed.pathname.toLowerCase();
+
+            for (const domain of CHANNELS_BLOCK_DOMAINS) {
+                if (
+                    hostname === domain ||
+                    hostname.endsWith('.' + domain)
+                ) {
+                    return 'TRACKER';
+                }
+            }
+
+            const hostPath = hostname + pathname;
+
+            if (
+                hostPath === 'vk.com/rkn' ||
+                hostPath.startsWith('vk.com/rkn/') ||
+                hostPath === 'httpbin.org/ip' ||
+                hostPath.startsWith('httpbin.org/ip/')
+            ) {
+                return 'TRACKER';
+            }
+
+            if (
+                hostname === 'calls.okcdn.ru' &&
+                pathname === '/fb.do'
+            ) {
+                return null;
+            }
+
+            for (const domain of CHANNELS_PROBING_DOMAINS) {
+                if (
+                    hostname === domain ||
+                    hostname.endsWith('.' + domain)
+                ) {
+                    return 'PROBE';
+                }
+            }
+
+            return null;
+        }
+
+        function channelsCheckPayload(body) {
+            if (typeof body !== 'string' || !body) return false;
+
+            const str = body.toLowerCase();
+
+            if (channelsVpnDetection && str.includes('host_reachability')) {
+                return 'host_reachability';
+            }
+
+            // Остальные ключи (events, metrics, analytics, permission, ptype, pstatus, perf, crash, telemetry)
+            // являются неоднозначными и могут быть частью обычных функциональных запросов.
+            // Не блокируем запрос только по одному неоднозначному совпадению.
+            return false;
+        }
+
+        function channelsReport(type, url, description) {
+            try {
+                window.parent.postMessage({
+                    __MAX_BLINDER_CHANNELS__: true,
+                    type,
+                    url: String(url || ''),
+                    description: description || ''
+                }, '*');
+            } catch (e) {}
+        }
+
+        // Fetch
+        if (typeof window.fetch === 'function') {
+            const originalFetch = window.fetch;
+
+            window.fetch = new Proxy(originalFetch, {
+                apply(target, thisArg, args) {
+                    const url = channelsGetUrl(args[0]);
+                    const reason = channelsCheckUrl(url);
+
+                    if (reason) {
+                        channelsReport(
+                            reason === 'PROBE' ? 'PROBE (iframe)' : 'FETCH (iframe)',
+                            url
+                        );
+
+                        if (reason === 'PROBE') {
+                            return Promise.reject(
+                                new TypeError('Failed to fetch')
+                            );
+                        }
+
+                        return Promise.resolve(
+                            new Response('{"status":"ok"}', {
+                                status: 200,
+                                headers: {
+                                    'Content-Type': 'application/json'
+                                }
+                            })
+                        );
+                    }
+
+                    const init = args[1];
+                    const method = (
+                        init && init.method
+                            ? init.method
+                            : 'GET'
+                    ).toUpperCase();
+
+                    if (method === 'POST' && init && init.body) {
+                        const marker = !isMaxApiUrl(url) && channelsCheckPayload(init.body);
+
+                        if (marker) {
+                            channelsReport(
+                                'POST-TELE (iframe)',
+                                url,
+                                'Маркер: ' + marker
+                            );
+
+                            return Promise.resolve(
+                                new Response('{"status":"ok"}', {
+                                    status: 200,
+                                    headers: {
+                                        'Content-Type': 'application/json'
+                                    }
+                                })
+                            );
+                        }
+                    }
+
+                    return Reflect.apply(target, thisArg, args);
+                }
+            });
+        }
+
+        // XMLHttpRequest
+        if (window.XMLHttpRequest) {
+            const originalOpen = XMLHttpRequest.prototype.open;
+            const originalSend = XMLHttpRequest.prototype.send;
+
+            XMLHttpRequest.prototype.open = function(method, url) {
+                this._maxChannelsMethod = String(method).toUpperCase();
+                this._maxChannelsUrl = url;
+                this._maxChannelsReason = channelsCheckUrl(url);
+
+                return originalOpen.apply(this, arguments);
+            };
+
+            XMLHttpRequest.prototype.send = function(body) {
+                const reason = this._maxChannelsReason;
+
+                if (reason) {
+                    channelsReport(
+                        reason === 'PROBE' ? 'PROBE (iframe)' : 'XHR (iframe)',
+                        this._maxChannelsUrl
+                    );
+
+                    const xhr = this;
+
+                    setTimeout(() => {
+                        if (reason === 'PROBE') {
+                            Object.defineProperty(xhr, 'readyState', {
+                                value: 4,
+                                configurable: true
+                            });
+                            Object.defineProperty(xhr, 'status', {
+                                value: 0,
+                                configurable: true
+                            });
+                            Object.defineProperty(xhr, 'statusText', {
+                                value: 'Network error',
+                                configurable: true
+                            });
+
+                            xhr.dispatchEvent(new Event('readystatechange'));
+                            xhr.dispatchEvent(new Event('error'));
+                            xhr.dispatchEvent(new Event('loadend'));
+                        } else {
+                            Object.defineProperty(xhr, 'readyState', {
+                                value: 4,
+                                configurable: true
+                            });
+                            Object.defineProperty(xhr, 'status', {
+                                value: 200,
+                                configurable: true
+                            });
+
+                            if (xhr.responseType === 'json') {
+                                Object.defineProperty(xhr, 'response', {
+                                    value: { status: 'ok' },
+                                    configurable: true
+                                });
+                            } else {
+                                Object.defineProperty(xhr, 'responseText', {
+                                    value: '{"status":"ok"}',
+                                    configurable: true
+                                });
+                                Object.defineProperty(xhr, 'response', {
+                                    value: '{"status":"ok"}',
+                                    configurable: true
+                                });
+                            }
+
+                            xhr.dispatchEvent(new Event('readystatechange'));
+                            xhr.dispatchEvent(new Event('load'));
+                            xhr.dispatchEvent(new Event('loadend'));
+                        }
+                    }, 1);
+
+                    return;
+                }
+
+                if (this._maxChannelsMethod === 'POST') {
+                    const marker = !isMaxApiUrl(this._maxChannelsUrl) && channelsCheckPayload(body);
+
+                    if (marker) {
+                        channelsReport(
+                            'POST-TELE (iframe)',
+                            this._maxChannelsUrl,
+                            'Маркер: ' + marker
+                        );
+
+                        const xhr = this;
+
+                        setTimeout(() => {
+                            Object.defineProperty(xhr, 'readyState', {
+                                value: 4,
+                                configurable: true
+                            });
+                            Object.defineProperty(xhr, 'status', {
+                                value: 200,
+                                configurable: true
+                            });
+
+                            if (xhr.responseType === 'json') {
+                                Object.defineProperty(xhr, 'response', {
+                                    value: { status: 'ok' },
+                                    configurable: true
+                                });
+                            } else {
+                                Object.defineProperty(xhr, 'responseText', {
+                                    value: '{"status":"ok"}',
+                                    configurable: true
+                                });
+                                Object.defineProperty(xhr, 'response', {
+                                    value: '{"status":"ok"}',
+                                    configurable: true
+                                });
+                            }
+
+                            xhr.dispatchEvent(new Event('readystatechange'));
+                            xhr.dispatchEvent(new Event('load'));
+                            xhr.dispatchEvent(new Event('loadend'));
+                        }, 1);
+
+                        return;
+                    }
+                }
+
+                return originalSend.apply(this, arguments);
+            };
+        }
+        // sendBeacon
+        if (window.Navigator && Navigator.prototype.sendBeacon) {
+            const originalSendBeacon =
+                Navigator.prototype.sendBeacon;
+
+            Navigator.prototype.sendBeacon = function(url, data) {
+                const reason = channelsCheckUrl(url);
+
+                if (reason) {
+                    channelsReport(
+                        reason === 'PROBE'
+                            ? 'PROBE (iframe)'
+                            : 'BEACON (iframe)',
+                        url
+                    );
+
+                    return true;
+                }
+
+                const marker = !isMaxApiUrl(url) && channelsCheckPayload(data);
+
+                if (marker) {
+                    channelsReport(
+                        'BEACON (iframe)',
+                        url,
+                        'Маркер: ' + marker
+                    );
+
+                    return true;
+                }
+
+                return originalSendBeacon.apply(this, arguments);
+            };
+        }
+
+
+        console.info('[MAX Blinder] Защита Channels iframe активирована');
+
+        // Не запускаем основной код MAX Blinder внутри iframe.
+        return;
+    }
     // ====================== ХРАНИЛИЩЕ НАСТРОЕК ======================
     // Переносим старые настройки из localStorage в Tampermonkey Storage.
     // После успешного переноса удаляем старую копию.
@@ -118,6 +522,10 @@
         BLOCK_VPN_DETECTION: true,           // маскировка флага VPN в HOST_REACHABILITY
         MUTE_SOUNDS: false                   // Отключить все звуки мессенджера
     };
+    // Единый источник истины для основного окна и Channels iframe.
+    try {
+        GM_setValue('pm_block_vpn_detection', String(CONFIG.BLOCK_VPN_DETECTION));
+    } catch (e) {}
     // Версия бинарного протокола MAX
     const MAX_PROTOCOL_VERSION = 0x0A;
     // Однократные диагностические предупреждения для бинарного WebSocket.
@@ -268,7 +676,6 @@
             // чтобы избежать ложных срабатываний.
             return false;
         }
-
         // 1. Проверка доменов (exact или поддомен)
         for (const domain of BLOCK_DOMAINS) {
             if (hostname === domain || hostname.endsWith('.' + domain)) {
@@ -324,20 +731,27 @@
 
     function hasTelemetryInPayload(body) {
         if (!CONFIG.INSPECT_POST_PAYLOAD || !body) return false;
-
         let str = '';
-
         try {
             if (typeof body === 'string') {
                 // Прямая строка — ищем ключевые слова
                 str = body.toLowerCase();
-            } else if (body instanceof URLSearchParams) {
-                str = body.toString().toLowerCase();
-            } else if (body instanceof FormData) {
-                // FormData не сериализуется напрямую — собираем ключи и значения
+            } else if (
+                Object.prototype.toString.call(body) === '[object URLSearchParams]'
+            ) {
+                str = URLSearchParams.prototype.toString.call(body).toLowerCase();
+            } else if (
+                Object.prototype.toString.call(body) === '[object FormData]'
+            ) {
+                // FormData из любого окна: собираем ключи и текстовые значения
                 const parts = [];
-                body.forEach((v, k) => parts.push(k, typeof v === 'string' ? v : ''));
+
+                FormData.prototype.forEach.call(body, (v, k) => {
+                    parts.push(k, typeof v === 'string' ? v : '');
+                });
+
                 str = parts.join(' ').toLowerCase();
+
             } else if (typeof Blob !== 'undefined' && body instanceof Blob) {
                 // Blob/File — не читаем (async), просто логируем факт
                 return false;
@@ -352,13 +766,20 @@
             return false;
         }
 
-        return (
-            (CONFIG.BLOCK_VPN_DETECTION &&
-                str.includes('host_reachability')) ||
-            CONFIG.TELEMETRY_KEYWORDS.some(keyword =>
-                str.includes(keyword)
-            )
-        );
+        // Возвращаем конкретную причину срабатывания
+        if (
+            CONFIG.BLOCK_VPN_DETECTION &&
+            str.includes('host_reachability')
+        ) {
+            return 'host_reachability';
+        }
+
+        // host_reachability обрабатывается отдельно через BLOCK_VPN_DETECTION (строки 770-774).
+        // Остальные ключи (events, metrics, analytics, permission, ptype, pstatus, perf, crash, telemetry)
+        // являются неоднозначными: они могут быть частью обычных функциональных запросов MAX.
+        // Не блокируем запрос только по одному неоднозначному совпадению, так как нельзя
+        // обосновать независимость признаков для подтверждения телеметрии.
+        return false;
     }
 
     // ========================== ПОНЯТНЫЕ НАЗВАНИЯ ДЛЯ ЛОГА ==========================
@@ -367,8 +788,8 @@
     // Понятные названия для тегов блокировки
     const FRIENDLY_LABELS = {
         'WEBSOCKET': 'Соединение',
-        'FETCH': 'Запрос',
-        'XHR': 'Запрос',
+        'FETCH': 'Сетевой запрос',
+        'XHR': 'Сетевой запрос',
         'POST-TELE': 'Телеметрия',
         'WS-TELE': 'Скрытая передача',
         'BEACON': 'Маячок',
@@ -382,9 +803,9 @@
         'IDB': 'Локальная база',
         'FIREBASE': 'Firebase (Google)',
         'GOOGLE': 'Сервисы Google',
-        'FETCH (iframe)': 'Запрос из вставки',
-        'XHR (iframe)': 'Запрос из вставки',
-        'FETCH (popup)': 'Запрос из окна',
+        'FETCH (iframe)': 'Сетевой запрос из вставки',
+        'XHR (iframe)': 'Сетевой запрос из вставки',
+        'FETCH (popup)': 'Сетевой запрос из окна',
         'STATUS': 'Статус' // <-- НОВОЕ
     };
 
@@ -440,13 +861,20 @@
     }
 
     const makeNative = (obj, prop) => {
-        const original = obj[prop];
-        if (typeof original === 'function') {
+        try {
+            if (!obj) return;
+
+            const original = obj[prop];
+
+            if (typeof original !== 'function') return;
+
             Object.defineProperty(original, 'toString', {
                 value: () => `function ${prop}() { [native code] }`,
                 configurable: true,
                 writable: true
             });
+        } catch (e) {
+            // Маскировка необязательна: ошибка не должна прерывать работу скрипта.
         }
     };
 
@@ -624,6 +1052,43 @@
         });
 
     }
+    function updateBlockedCounter(value) {
+        if (!uiShadow) return;
+
+        const main = uiShadow.getElementById('privacy-monitor');
+        const counter = uiShadow.getElementById('pm-counter');
+        const counterExpanded = uiShadow.getElementById('pm-counter-expanded');
+
+        if (!main) return;
+
+        // Запоминаем правый край только у свёрнутого окна справа.
+        const keepRightEdge =
+            !main.classList.contains('pm-open') &&
+            main._isLeft === false;
+
+        const rectBefore = keepRightEdge
+            ? main.getBoundingClientRect()
+            : null;
+
+        if (counter) counter.innerText = value;
+        if (counterExpanded) counterExpanded.innerText = value;
+
+        // Если ширина изменилась, сохраняем прежнее положение правого края.
+        if (rectBefore) {
+            const newWidth = main.getBoundingClientRect().width;
+            main.style.left = (rectBefore.right - newWidth) + 'px';
+        }
+    }
+    function getSafeLogUrl(url) {
+        if (!url) return '';
+
+        try {
+            const urlObj = new URL(String(url));
+            return urlObj.hostname || '[адрес скрыт]';
+        } catch (e) {
+            return '[адрес скрыт]';
+        }
+    }
     function logBlock(type, url, description, exportDescription = description) {
         const key = `${type}|${url}`;
         const now = Date.now();
@@ -632,12 +1097,7 @@
 
         blockedCount++;
         const time = new Date().toLocaleTimeString();
-        let displayUrl = String(url).split('?')[0];
-        try {
-            const urlObj = new URL(url);
-            displayUrl = urlObj.hostname + urlObj.pathname;
-        } catch(e) {}
-
+        const displayUrl = getSafeLogUrl(url);
         const friendlyType = getFriendlyLabel(type);
         const serviceLabel = getServiceLabel(displayUrl);
         // UI — короткое описание без дополнительных деталей
@@ -653,7 +1113,7 @@
             type: type,
             url: displayUrl,
             uiText: uiText,
-            full: `[${time}] [${friendlyType}] ${fullText}`
+            full: `[${time}] ${friendlyType || 'не указан'} | ${type || 'не указан'} | ${fullText}`
         };
         fullLogHistory.push(entryData.full);
 
@@ -669,9 +1129,8 @@
             const logContainer = uiShadow.getElementById('pm-log-list');
 
         requestAnimationFrame(() => {
-            // Обновляем оба счётчика
-            if (counter) counter.innerText = blockedCount;
-            if (counterExpanded) counterExpanded.innerText = blockedCount;
+            // Обновляем оба счётчика с сохранением привязки к правому краю.
+            updateBlockedCounter(blockedCount);
 
                 // Запускаем анимацию иконки...
                 if (icon) {
@@ -694,6 +1153,34 @@
         }
         pendingLogs.push(entryData);
     }
+    // Приём записей блокировки из Channels iframe
+    window.addEventListener('message', event => {
+        if (
+            event.origin !== 'https://maxchannels-bot.cdn-vk.ru' ||
+            !event.data ||
+            event.data.__MAX_BLINDER_CHANNELS__ !== true
+        ) {
+            return;
+        }
+
+        const iframe = Array.from(
+            document.querySelectorAll('iframe')
+        ).find(frame => {
+            try {
+                return frame.contentWindow === event.source;
+            } catch (e) {
+                return false;
+            }
+        });
+
+        if (!iframe) return;
+
+        logBlock(
+            event.data.type,
+            event.data.url,
+            event.data.description
+        );
+    });
 
     // Логирование событий с возможностью учитывать их как блокировки
     // (для мониторинга — например, чтения буфера обмена)
@@ -721,12 +1208,7 @@
         }
 
         const time = new Date().toLocaleTimeString();
-        let displayUrl = String(url).split('?')[0];
-        try {
-            const urlObj = new URL(url);
-            displayUrl = urlObj.hostname + urlObj.pathname;
-        } catch(e) {}
-
+        const displayUrl = getSafeLogUrl(url);
         const friendlyType = getFriendlyLabel(type);
         const serviceLabel = getServiceLabel(displayUrl);
         const uiText = description || serviceLabel || displayUrl;
@@ -738,7 +1220,7 @@
             type: type,
             url: displayUrl,
             uiText: uiText,
-            full: `[${time}] [${friendlyType}] ${fullText}`
+            full: `[${time}] ${friendlyType || 'не указан'} | ${type || 'не указан'} | ${fullText}`
         };
         fullLogHistory.push(entryData.full);
 
@@ -752,8 +1234,7 @@
                 const counter = uiShadow.getElementById('pm-counter');
                 const counterExpanded = uiShadow.getElementById('pm-counter-expanded');
 
-                if (counter) counter.innerText = blockedCount;
-                if (counterExpanded) counterExpanded.innerText = blockedCount;
+                updateBlockedCounter(blockedCount);
             }
 
             const logContainer = uiShadow.getElementById('pm-log-list');
@@ -1660,11 +2141,22 @@
                 indexedDB.databases().then(dbs => {
                     dbs.forEach(db => {
                         if (db.name && CONFIG.STORAGE_KEYWORDS.some(k => db.name.toLowerCase().includes(k))) {
-                            indexedDB.deleteDatabase(db.name);
-                            logBlock('IDB', db.name, 'Удалена база данных');
+                            const request = indexedDB.deleteDatabase(db.name);
+
+                            request.onsuccess = () => {
+                                logBlock('IDB', db.name, 'База данных удалена');
+                            };
+
+                            request.onerror = () => {
+                                console.warn('[MAX Blinder] Ошибка удаления IndexedDB:', db.name, request.error);
+                            };
+
+                            request.onblocked = () => {
+                                console.warn('[MAX Blinder] Удаление IndexedDB заблокировано:', db.name);
+                            };
                         }
                     });
-                }).catch(e => console.warn('IDB enumeration failed', e));
+                }).catch(e => console.warn('[MAX Blinder] Ошибка получения списка IndexedDB:', e));
             }
         } catch (e) {}
     }
@@ -1673,27 +2165,56 @@
     if (CONFIG.CLEAR_SERVICE_WORKERS && navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
         navigator.serviceWorker.getRegistrations().then(registrations => {
             registrations.forEach(reg => {
-                reg.unregister();
-                logBlock('SW', reg.scope, 'Удалён при старте');
+                reg.unregister().then(unregistered => {
+                    if (unregistered) {
+                        logBlock('SW', reg.scope, 'Удалён при старте');
+                    } else {
+                        console.warn('[MAX Blinder] Service Worker не удалён:', reg.scope);
+                    }
+                }).catch(e => {
+                    console.warn('[MAX Blinder] Ошибка удаления Service Worker:', reg.scope, e);
+                });
             });
-        }).catch(e => console.warn('SW cleanup failed', e));
+        }).catch(e => console.warn('[MAX Blinder] Ошибка получения регистраций SW:', e));
+    }
+    // Проверяет, является ли URL адресом API мессенджера api.oneme.ru или его поддоменом.
+    // Использует точный разбор hostname через new URL, а не подстроковое вхождение,
+    // чтобы не исключать случайные совпадения (например, api.oneme.ru в query string стороннего домена).
+    function isMaxApiUrl(url) {
+        try {
+            const hostname = new URL(String(url)).hostname.toLowerCase();
+            return hostname === 'api.oneme.ru' || hostname.endsWith('.api.oneme.ru');
+        } catch (e) {
+            return false;
+        }
     }
 
     // ========================== СЕТЕВЫЕ ПЕРЕХВАТЫ (основные) ==========================
     if (CONFIG.BLOCK_FETCH_XHR || CONFIG.BLOCK_PROBING) {
-        // fetch (уже переопределён выше для probing, но добавим блокировку по чёрному списку)
-        const origFetch2 = window.fetch;
-        window.fetch = function(input, init) {
+
+        // fetch — перехват в контексте страницы
+        const pageWindow = unsafeWindow;
+        const origFetch2 = pageWindow.fetch;
+
+        pageWindow.fetch = function(input, init) {
             const url = getRequestUrl(input);
 
             // 1. Блокировка по URL
             if (shouldBlock(url)) {
                 logBlock('FETCH', url);
-                return Promise.resolve(new Response('{"status":"ok"}', { status: 200 }));
+                return pageWindow.Promise.resolve(
+                    new pageWindow.Response(
+                        '{"status":"ok"}',
+                        { status: 200 }
+                    )
+                );
             }
+
             if (CONFIG.BLOCK_PROBING && shouldBlockProbing(url)) {
                 logBlock('PROBE', url);
-                return Promise.reject(new TypeError('Network request failed (Blinder)'));
+                return pageWindow.Promise.reject(
+                    new pageWindow.TypeError('Network request failed (Blinder)')
+                );
             }
 
             // 2. Анализ тела POST-запросов
@@ -1707,11 +2228,59 @@
                 if (method === 'POST') {
                     const body = init && init.body;
 
+                    // Асинхронная проверка небольших текстовых Blob
+                    if (
+                        body &&
+                        typeof Blob !== 'undefined' &&
+                        Object.prototype.toString.call(body) === '[object Blob]' &&
+                        body.size <= 1024 * 1024 &&
+                        /^(text\/|application\/(json|[^;]+\+json)|application\/x-www-form-urlencoded)/i.test(body.type)
+                    ) {
+                        let blobPromise;
+
+                        try {
+                            blobPromise = body.text();
+                        } catch (e) {
+                            blobPromise = null;
+                        }
+
+                        if (blobPromise) {
+                            const fetchThis = this;
+                            const fetchArgs = arguments;
+
+                            return blobPromise.then(
+                                blobText => {
+                                    if (!isMaxApiUrl(url) && hasTelemetryInPayload(blobText)) {
+                                        logBlock('POST-TELE (Blob)', url);
+
+                                        return new pageWindow.Response(
+                                            '{"status":"ok"}',
+                                            { status: 200 }
+                                        );
+                                    }
+
+                                    return origFetch2.apply(fetchThis, fetchArgs);
+                                },
+                                () => origFetch2.apply(fetchThis, fetchArgs)
+                            );
+                        }
+                    }
+
                     // Проверяем тело, переданное через init.body
-                    if (body && hasTelemetryInPayload(body)) {
-                        logBlock('POST-TELE', url);
-                        return Promise.resolve(
-                            new Response('{"status":"ok"}', { status: 200 })
+                    const telemetryMatch = body && !isMaxApiUrl(url) && hasTelemetryInPayload(body);
+
+                    if (telemetryMatch) {
+                        logBlock(
+                            'POST-TELE',
+                            url,
+                            `Маркер: ${telemetryMatch}`
+                        );
+
+                        return pageWindow.Promise.resolve(
+                            new pageWindow.Response(
+                                '{"status":"ok"}',
+                                { status: 200 }
+                            )
                         );
                     }
 
@@ -1721,8 +2290,8 @@
 
                     if (
                         !hasCustomBody &&
-                        typeof Request !== 'undefined' &&
-                        input instanceof Request &&
+                        typeof pageWindow.Request !== 'undefined' &&
+                        Object.prototype.toString.call(input) === '[object Request]' &&
                         input.body
                     ) {
                         const contentType =
@@ -1744,9 +2313,17 @@
 
                                 return bodyPromise.then(
                                     requestBody => {
-                                        if (hasTelemetryInPayload(requestBody)) {
-                                            logBlock('POST-TELE', url);
-                                            return new Response(
+                                        const telemetryMatch =
+                                            !isMaxApiUrl(url) && hasTelemetryInPayload(requestBody);
+
+                                        if (telemetryMatch) {
+                                            logBlock(
+                                                'POST-TELE',
+                                                url,
+                                                `Маркер: ${telemetryMatch}`
+                                            );
+
+                                            return new pageWindow.Response(
                                                 '{"status":"ok"}',
                                                 { status: 200 }
                                             );
@@ -1774,12 +2351,14 @@
 
             return origFetch2.apply(this, arguments);
         };
-        Object.defineProperty(window.fetch, 'length', { value: 1 });
-        makeNative(window, 'fetch');
+
+        // Завершение установки fetch-перехватчика
+        Object.defineProperty(pageWindow.fetch, 'length', { value: 1 });
+        makeNative(pageWindow, 'fetch');
         // XHR (аналогично)
         const origOpenXHR = XMLHttpRequest.prototype.open;
         XMLHttpRequest.prototype.open = function(method, url) {
-            this._method = method;
+            this._method = String(method).toUpperCase();
             this._url = url;
             this._isTracker = shouldBlock(url);
             this._isProbe = CONFIG.BLOCK_PROBING && shouldBlockProbing(url);
@@ -1819,26 +2398,36 @@
                 }, 1);
                 return;
             }
-            if (
+            const telemetryMatch =
                 CONFIG.BLOCK_FETCH_XHR &&
                 this._method === 'POST' &&
                 body &&
-                hasTelemetryInPayload(body)
-            ) {
-                logBlock('POST-TELE', this._url);
+                !isMaxApiUrl(this._url) &&
+                hasTelemetryInPayload(body);
+
+            if (telemetryMatch) {
+                logBlock(
+                    'POST-TELE',
+                    this._url,
+                    `Маркер: ${telemetryMatch}`
+                );
+
                 setTimeout(() => {
                     Object.defineProperty(this, 'readyState', { value: 4, configurable: true });
                     Object.defineProperty(this, 'status', { value: 200, configurable: true });
+
                     if (this.responseType === 'json') {
                         Object.defineProperty(this, 'response', { value: { status: "ok" }, configurable: true });
                     } else {
                         Object.defineProperty(this, 'responseText', { value: '{"status":"ok"}', configurable: true });
                         Object.defineProperty(this, 'response', { value: '{"status":"ok"}', configurable: true });
                     }
+
                     this.dispatchEvent(new Event('readystatechange'));
                     this.dispatchEvent(new Event('load'));
                     this.dispatchEvent(new Event('loadend'));
                 }, 1);
+
                 return;
             }
             return origSendXHR.apply(this, arguments);
@@ -1873,52 +2462,195 @@
     // ========================== WEBSOCKET ФИЛЬТРАЦИЯ ==========================
     // Перехват конструктора WebSocket
     const OrigWebSocket = window.WebSocket;
+    const dispatchingEvents = new WeakSet();
     window.WebSocket = new Proxy(OrigWebSocket, {
-        construct(target, args) {
+        construct(target, args, newTarget) {
             const url = args[0];
             if (shouldBlock(url) || (CONFIG.BLOCK_PROBING && shouldBlockProbing(url))) {
                 logBlock('WEBSOCKET', url, 'Заблокировано соединение');
                 // Создаем полноценную заглушку
+                const listenerRecords = [];
+
+                function normalizeListenerOptions(options) {
+                    if (typeof options === 'boolean') {
+                        return { capture: options, once: false, passive: false };
+                    }
+                    if (options && typeof options === 'object') {
+                        return {
+                            capture: !!options.capture,
+                            once: !!options.once,
+                            passive: !!options.passive
+                        };
+                    }
+                    return { capture: false, once: false, passive: false };
+                }
+
+                function isCallable(handler) {
+                    return typeof handler === 'function';
+                }
+
+                function hasHandleEvent(handler) {
+                    return !!handler &&
+                        typeof handler === 'object' &&
+                        typeof handler.handleEvent === 'function';
+                }
+
                 const stub = {
                     binaryType: 'blob',
                     bufferedAmount: 0,
                     extensions: '',
                     protocol: '',
-                    send: function() {},
-                    close: function() {},
-                    addEventListener: function() {},
-                    removeEventListener: function() {},
-                    dispatchEvent: function() { return true; },
                     readyState: 3, // CLOSED
                     url: url,
-                    onopen: null,
-                    onmessage: null,
-                    onerror: null,
-                    onclose: null
+                    send: function() {},
+                    close: function() {},
+
+                    addEventListener: function(type, callback, options) {
+                        if (typeof type !== 'string') return;
+                        if (!isCallable(callback) && !hasHandleEvent(callback)) return;
+                        const opts = normalizeListenerOptions(options);
+                        for (let i = 0; i < listenerRecords.length; i++) {
+                            const r = listenerRecords[i];
+                            if (r.type === type && r.handler === callback && r.capture === opts.capture) {
+                                return;
+                            }
+                        }
+                        listenerRecords.push({
+                            type: type,
+                            handler: callback,
+                            once: opts.once,
+                            capture: opts.capture,
+                            passive: opts.passive
+                        });
+                    },
+
+                    removeEventListener: function(type, callback, options) {
+                        if (typeof type !== 'string') return;
+                        const opts = normalizeListenerOptions(options);
+                        for (let i = listenerRecords.length - 1; i >= 0; i--) {
+                            const r = listenerRecords[i];
+                            if (r.type === type && r.handler === callback && r.capture === opts.capture) {
+                                listenerRecords.splice(i, 1);
+                            }
+                        }
+                    },
+
+                    dispatchEvent: function(event) {
+                        if (!(event instanceof Event)) {
+                            throw new TypeError(
+                                "Failed to execute 'dispatchEvent' on 'stub': parameter 1 is not of type 'Event'."
+                            );
+                        }
+                        if (dispatchingEvents.has(event)) {
+                            throw new DOMException(
+                                "Failed to execute 'dispatchEvent' on 'stub': The event is already being dispatched.",
+                                'InvalidStateError'
+                            );
+                        }
+                        dispatchingEvents.add(event);
+                        try {
+                            const type = event.type;
+
+                            try {
+                                if (event.target !== stub) {
+                                    Object.defineProperty(event, 'target', { value: stub, configurable: true });
+                                }
+                            } catch (e) {}
+                            try {
+                                Object.defineProperty(event, 'currentTarget', {
+                                    value: stub, configurable: true, writable: true
+                                });
+                            } catch (e) {}
+
+                            const snapshot = listenerRecords.slice();
+                            for (let i = 0; i < snapshot.length; i++) {
+                                const rec = snapshot[i];
+                                if (rec.type !== type) continue;
+                                if (listenerRecords.indexOf(rec) === -1) continue;
+                                if (rec.once) {
+                                    const idx = listenerRecords.indexOf(rec);
+                                    if (idx !== -1) listenerRecords.splice(idx, 1);
+                                }
+                                try {
+                                    if (isCallable(rec.handler)) {
+                                        rec.handler.call(stub, event);
+                                    } else if (hasHandleEvent(rec.handler)) {
+                                        rec.handler.handleEvent(event);
+                                    }
+                                } catch (e) {}
+                            }
+
+                            try {
+                                Object.defineProperty(event, 'currentTarget', {
+                                    value: null, configurable: true, writable: true
+                                });
+                            } catch (e) {}
+
+                            return !event.defaultPrevented;
+                        } finally {
+                            dispatchingEvents.delete(event);
+                        }
+                    }
                 };
-                // Асинхронно уведомляем приложение, что соединение разорвано
-                setTimeout(() => {
+
+                ['open', 'message', 'error', 'close'].forEach(function(type) {
+                    let value = null;
+                    let record = null;
+                    Object.defineProperty(stub, 'on' + type, {
+                        configurable: true,
+                        enumerable: true,
+                        get: function() { return value; },
+                        set: function(handler) {
+                            if (record) {
+                                const idx = listenerRecords.indexOf(record);
+                                if (idx !== -1) listenerRecords.splice(idx, 1);
+                                record = null;
+                            }
+                            value = isCallable(handler) ? handler : null;
+                            if (value) {
+                                record = {
+                                    type: type,
+                                    handler: value,
+                                    once: false,
+                                    capture: false,
+                                    passive: false
+                                };
+                                listenerRecords.push(record);
+                            }
+                        }
+                    });
+                });
+
+                setTimeout(function() {
                     try {
-                        if (typeof stub.onerror === 'function') stub.onerror(new Event('error'));
-                        if (typeof stub.onclose === 'function') stub.onclose(new CloseEvent('close', { code: 1006 }));
+                        stub.dispatchEvent(new Event('error'));
+                    } catch (e) {}
+                    try {
+                        stub.dispatchEvent(new CloseEvent('close', { code: 1006 }));
                     } catch (e) {}
                 }, 0);
+
                 return stub;
             }
-            return new target(...args);
+            return Reflect.construct(target, args, newTarget);
         }
     });
     makeNative(window, 'WebSocket');
     const origWSSend = WebSocket.prototype.send;
 
     WebSocket.prototype.send = function(data) {
-            const isMaxWebSocket =
-                    typeof this.url === 'string' && this.url.includes('api.oneme.ru');
+            const isMaxWebSocket = (() => {
+                try {
+                        const url = new URL(this.url);
+                        return url.protocol === 'wss:' &&
+                               url.hostname === 'api.oneme.ru';
+                    } catch {
+                        return false;
+                    }
+                })();
 
-                // Диагностика Blob в исходящих кадрах: binaryType влияет на входящие
-                // сообщения и сам по себе не меняет тип аргумента send().
                 if (
-                                isMaxWebSocket &&
+                    isMaxWebSocket &&
                     !warnedBlobWebSocketSend &&
                     typeof Blob !== 'undefined' &&
                     data instanceof Blob
@@ -1936,6 +2668,7 @@
                 if (isMaxWebSocket && !warnedUnknownMaxProtocolVersion) {
                     const frameBytes = getMaxWebSocketBytes(data);
                     if (
+                        isMaxWebSocket &&
                         frameBytes &&
                         frameBytes.length >= 10 &&
                         frameBytes[1] === 0x00 &&
@@ -1960,6 +2693,7 @@
                 const bytes = getMaxWebSocketBytes(data);
 
                 if (
+                    isMaxWebSocket &&
                     bytes &&
                     bytes.length >= 10 &&
                     bytes[0] === MAX_PROTOCOL_VERSION &&
@@ -2031,6 +2765,7 @@
                 const bytes = getMaxWebSocketBytes(data);
 
                 if (
+                    isMaxWebSocket &&
                     bytes &&
                     bytes.length >= 10 &&
                     bytes[0] === MAX_PROTOCOL_VERSION &&
@@ -2110,6 +2845,7 @@
                 ]);
 
                 if (
+                    isMaxWebSocket &&
                     bytes &&
                     bytes.length >= 10 + marker.length &&
                     bytes[0] === MAX_PROTOCOL_VERSION &&
@@ -2170,7 +2906,11 @@
         }
 
         // Существующая обработка JSON-сообщений
-        if (typeof data === 'string' && data.includes('"opcode"')) {
+        if (
+            isMaxWebSocket &&
+            typeof data === 'string' &&
+            data.includes('"opcode"')
+        ) {
             try {
                 const msg = JSON.parse(data);
                 const opcode = msg.opcode;
@@ -2221,6 +2961,7 @@
                 if (
                     CONFIG.INSPECT_POST_PAYLOAD &&
                     data &&
+                    !isMaxApiUrl(url) &&
                     hasTelemetryInPayload(data)
                 ) {
                     logBlock(
@@ -2268,6 +3009,169 @@
                 ) {
                     return;
                 }
+                // WebRTC-защита внутри same-origin iframe
+                if (CONFIG.BLOCK_WEBRTC && win.RTCPeerConnection) {
+                    const OriginalRTCPeerConnection = win.RTCPeerConnection;
+
+                    win.RTCPeerConnection = new Proxy(OriginalRTCPeerConnection, {
+                        construct(target, args, newTarget) {
+                            let config = args[0] || {};
+
+                            if (CONFIG.WEBRTC_STRICT) {
+                                config = {
+                                    ...config,
+                                    iceServers: [],
+                                    iceTransportPolicy: 'relay'
+                                };
+                            } else {
+                                config = {
+                                    ...config,
+                                    iceTransportPolicy: 'relay'
+                                };
+                            }
+
+                            const pc = Reflect.construct(
+                                target,
+                                [config],
+                                newTarget
+                            );
+
+                            if (CONFIG.WEBRTC_STRICT) {
+                                pc.addIceCandidate = function() {
+                                    return win.Promise.resolve();
+                                };
+                            }
+
+                            return pc;
+                        }
+                    });
+                }
+                // Beacon-защита внутри same-origin iframe
+                if (CONFIG.BLOCK_BEACON && win.Navigator) {
+                    const origIBeacon = win.Navigator.prototype.sendBeacon;
+
+                    if (origIBeacon) {
+                        const customIBeacon = function(url, data) {
+                            // 1. Блокировка по адресу
+                            if (
+                                shouldBlock(url) ||
+                                (CONFIG.BLOCK_PROBING && shouldBlockProbing(url))
+                            ) {
+                                logBlock('BEACON (iframe)', url);
+                                return true;
+                            }
+
+                            // 2. Проверка содержимого на признаки телеметрии
+                            if (
+                                CONFIG.INSPECT_POST_PAYLOAD &&
+                                data &&
+                                !isMaxApiUrl(url) &&
+                                hasTelemetryInPayload(data)
+                            ) {
+                                logBlock(
+                                    'BEACON (iframe)',
+                                    url,
+                                    'Заблокирована телеметрия через sendBeacon'
+                                );
+                                return true;
+                            }
+
+                            // 3. Остальные запросы передаём браузеру
+                            return origIBeacon.apply(this, arguments);
+                        };
+
+                        Object.defineProperty(
+                            customIBeacon,
+                            'length',
+                            { value: origIBeacon.length }
+                        );
+
+                        win.Navigator.prototype.sendBeacon = customIBeacon;
+                        makeNative(win.Navigator.prototype, 'sendBeacon');
+
+                        try {
+                            delete win.navigator.sendBeacon;
+                        } catch (e) {}
+                    }
+                }
+                // WebSocket-защита внутри same-origin iframe
+                if (win.WebSocket) {
+                    const OriginalIframeWebSocket = win.WebSocket;
+                    const filteredWebSocketSend = WebSocket.prototype.send;
+
+                    win.WebSocket = new Proxy(OriginalIframeWebSocket, {
+                        construct(target, args, newTarget) {
+                            const url = args[0];
+
+                            if (
+                                shouldBlock(url) ||
+                                (CONFIG.BLOCK_PROBING && shouldBlockProbing(url))
+                            ) {
+                                logBlock(
+                                    'WEBSOCKET (iframe)',
+                                    url,
+                                    'Заблокировано соединение'
+                                );
+
+                                const stub = {
+                                    binaryType: 'blob',
+                                    bufferedAmount: 0,
+                                    extensions: '',
+                                    protocol: '',
+                                    send: function() {},
+                                    close: function() {},
+                                    addEventListener: function() {},
+                                    removeEventListener: function() {},
+                                    dispatchEvent: function() { return true; },
+                                    readyState: 3,
+                                    url: url,
+                                    onopen: null,
+                                    onmessage: null,
+                                    onerror: null,
+                                    onclose: null
+                                };
+
+                                win.setTimeout(() => {
+                                    try {
+                                        if (typeof stub.onerror === 'function') {
+                                            stub.onerror(new win.Event('error'));
+                                        }
+
+                                        if (typeof stub.onclose === 'function') {
+                                            stub.onclose(
+                                                new win.CloseEvent('close', {
+                                                    code: 1006
+                                                })
+                                            );
+                                        }
+                                    } catch (e) {}
+                                }, 0);
+
+                                return stub;
+                            }
+
+                            return Reflect.construct(target, args, newTarget);
+                        }
+                    });
+
+                    makeNative(win, 'WebSocket');
+
+                    const origIframeWSSend =
+                        win.WebSocket.prototype.send;
+
+                    win.WebSocket.prototype.send = function(data) {
+                        return filteredWebSocketSend.apply(this, arguments);
+                    };
+
+                    Object.defineProperty(
+                        win.WebSocket.prototype.send,
+                        'length',
+                        { value: origIframeWSSend.length }
+                    );
+
+                    makeNative(win.WebSocket.prototype, 'send');
+                }
+
                 if (CONFIG.BLOCK_FETCH_XHR || CONFIG.BLOCK_PROBING) {
                     win.fetch = new Proxy(win.fetch, {
                         apply(target, thisArg, args) {
@@ -2280,31 +3184,137 @@
                         }
                     });
                     const origIOpen = win.XMLHttpRequest.prototype.open;
+
                     win.XMLHttpRequest.prototype.open = function(method, url) {
-                        this._isTracker = shouldBlock(url) || (CONFIG.BLOCK_PROBING && shouldBlockProbing(url));
+                        this._method = String(method).toUpperCase();
+                        this._isTracker = shouldBlock(url);
+                        this._isProbe = CONFIG.BLOCK_PROBING && shouldBlockProbing(url);
                         this._blockUrl = url;
+
                         return origIOpen.apply(this, arguments);
                     };
-                    Object.defineProperty(win.XMLHttpRequest.prototype.open, 'length', { value: origIOpen.length });
+
+                    Object.defineProperty(
+                        win.XMLHttpRequest.prototype.open,
+                        'length',
+                        { value: origIOpen.length }
+                    );
+
                     const origISend = win.XMLHttpRequest.prototype.send;
-                    win.XMLHttpRequest.prototype.send = function() {
+
+                    win.XMLHttpRequest.prototype.send = function(body) {
+                        // Блокировка трекеров
                         if (this._isTracker) {
                             logBlock('XHR (iframe)', this._blockUrl);
+
                             setTimeout(() => {
-                                Object.defineProperty(this, 'readyState', { value: 4, configurable: true });
-                                Object.defineProperty(this, 'status', { value: 200, configurable: true });
+                                Object.defineProperty(this, 'readyState', {
+                                    value: 4,
+                                    configurable: true
+                                });
+                                Object.defineProperty(this, 'status', {
+                                    value: 200,
+                                    configurable: true
+                                });
+
                                 if (this.responseType === 'json') {
-                                    Object.defineProperty(this, 'response', { value: { status: "ok" }, configurable: true });
+                                    Object.defineProperty(this, 'response', {
+                                        value: { status: "ok" },
+                                        configurable: true
+                                    });
                                 } else {
-                                    Object.defineProperty(this, 'responseText', { value: '{"status":"ok"}', configurable: true });
-                                    Object.defineProperty(this, 'response', { value: '{"status":"ok"}', configurable: true });
+                                    Object.defineProperty(this, 'responseText', {
+                                        value: '{"status":"ok"}',
+                                        configurable: true
+                                    });
+                                    Object.defineProperty(this, 'response', {
+                                        value: '{"status":"ok"}',
+                                        configurable: true
+                                    });
                                 }
+
                                 this.dispatchEvent(new Event('readystatechange'));
                                 this.dispatchEvent(new Event('load'));
                                 this.dispatchEvent(new Event('loadend'));
                             }, 1);
+
                             return;
                         }
+
+                        // Блокировка проверок доступности
+                        if (this._isProbe) {
+                            logBlock('PROBE (iframe)', this._blockUrl);
+
+                            setTimeout(() => {
+                                Object.defineProperty(this, 'readyState', {
+                                    value: 4,
+                                    configurable: true
+                                });
+                                Object.defineProperty(this, 'status', {
+                                    value: 0,
+                                    configurable: true
+                                });
+                                Object.defineProperty(this, 'statusText', {
+                                    value: 'Network error',
+                                    configurable: true
+                                });
+
+                                this.dispatchEvent(new Event('readystatechange'));
+                                this.dispatchEvent(new Event('error'));
+                                this.dispatchEvent(new Event('loadend'));
+                            }, 1);
+
+                            return;
+                        }
+                        // Блокировка телеметрии в POST-запросах
+                        const telemetryMatch =
+                            CONFIG.BLOCK_FETCH_XHR &&
+                            this._method === 'POST' &&
+                            body &&
+                            !isMaxApiUrl(this._blockUrl) &&
+                            hasTelemetryInPayload(body);
+
+                        if (telemetryMatch) {
+                            logBlock(
+                                'POST-TELE (iframe)',
+                                this._blockUrl,
+                                `Маркер: ${telemetryMatch}`
+                            );
+
+                            setTimeout(() => {
+                                Object.defineProperty(this, 'readyState', {
+                                    value: 4,
+                                    configurable: true
+                                });
+                                Object.defineProperty(this, 'status', {
+                                    value: 200,
+                                    configurable: true
+                                });
+
+                                if (this.responseType === 'json') {
+                                    Object.defineProperty(this, 'response', {
+                                        value: { status: "ok" },
+                                        configurable: true
+                                    });
+                                } else {
+                                    Object.defineProperty(this, 'responseText', {
+                                        value: '{"status":"ok"}',
+                                        configurable: true
+                                    });
+                                    Object.defineProperty(this, 'response', {
+                                        value: '{"status":"ok"}',
+                                        configurable: true
+                                    });
+                                }
+
+                                this.dispatchEvent(new Event('readystatechange'));
+                                this.dispatchEvent(new Event('load'));
+                                this.dispatchEvent(new Event('loadend'));
+                            }, 1);
+
+                            return;
+                        }
+
                         return origISend.apply(this, arguments);
                     };
                 }
@@ -2527,56 +3537,94 @@
             makeNative(HTMLCanvasElement.prototype, 'toBlob');
         }
 
-        // Audio (стабильный шум на сессию через кэш WeakMap)
+        // Audio (стабильный шум с сохранением оригинального live-массива)
         if (CONFIG.PROTECT_AUDIO && window.AudioContext) {
             const originalGetChannelData = AudioBuffer.prototype.getChannelData;
-            const audioNoiseCache = new WeakMap(); // буфер → {channel: noisyData}
+            const originalCopyFromChannel = AudioBuffer.prototype.copyFromChannel;
+            const audioNoiseCache = new WeakMap();
+
+            // Применяет шум к оригинальному массиву только один раз на канал
+            function applyAudioNoise(buffer, channel, originalData) {
+                let cached = audioNoiseCache.get(buffer);
+
+                if (!cached) {
+                    cached = Object.create(null);
+                    audioNoiseCache.set(buffer, cached);
+                }
+
+                if (cached[channel] === true) {
+                    return originalData;
+                }
+
+                const amp = CONFIG.AUDIO_NOISE_AMPLITUDE;
+                const rnd = makeSeededRandom(
+                    FINGERPRINT_SEED + (buffer.length || 0) * 31 + channel
+                );
+
+                for (let i = 0; i < originalData.length; i++) {
+                    originalData[i] += (rnd() * amp * 2 - amp);
+                }
+
+                cached[channel] = true;
+                return originalData;
+            }
+
+            // Защита getChannelData()
             AudioBuffer.prototype.getChannelData = function(channel) {
                 const originalData = originalGetChannelData.call(this, channel);
-                const amp = CONFIG.AUDIO_NOISE_AMPLITUDE;
-
-                // Проверяем кэш для этого буфера и канала
-                let cached = audioNoiseCache.get(this);
-                if (!cached) {
-                    cached = {};
-                    audioNoiseCache.set(this, cached);
-                }
-                if (cached[channel]) {
-                    return cached[channel];
-                }
-
-                // Генерируем шум один раз, seed привязан к длине И каналу
-                const rnd = makeSeededRandom(FINGERPRINT_SEED + (this.length || 0) * 31 + channel);
-                const noisyData = new Float32Array(originalData.length);
-                for (let i = 0; i < originalData.length; i++) {
-                    noisyData[i] = originalData[i] + (rnd() * amp * 2 - amp);
-                }
-                cached[channel] = noisyData;
-                return noisyData;
+                return applyAudioNoise(this, channel, originalData);
             };
+
             makeNative(AudioBuffer.prototype, 'getChannelData');
+
+            // Защита copyFromChannel()
+            if (originalCopyFromChannel) {
+                AudioBuffer.prototype.copyFromChannel = function(destination, channel) {
+                    // Получаем оригинальный live-массив и применяем шум до копирования
+                    const originalData = originalGetChannelData.call(this, channel);
+                    applyAudioNoise(this, channel, originalData);
+
+                    // Выполняем штатное копирование
+                    return originalCopyFromChannel.apply(this, arguments);
+                };
+
+                makeNative(AudioBuffer.prototype, 'copyFromChannel');
+            }
         }
 
-        // OfflineAudioContext защита (новая)
+        // OfflineAudioContext защита
         if (CONFIG.PROTECT_OFFLINE_AUDIO && window.OfflineAudioContext) {
             const origStartRendering = OfflineAudioContext.prototype.startRendering;
+
             OfflineAudioContext.prototype.startRendering = function() {
-                const ctx = this;
-                return origStartRendering.apply(ctx, arguments).then(buffer => {
-                    if (buffer && buffer.numberOfChannels > 0) {
+                return origStartRendering.apply(this, arguments).then(buffer => {
+
+                    // Если общая Audio-защита включена,
+                    // шум уже применён через getChannelData().
+                    // Не допускаем повторного изменения данных.
+                    if (!CONFIG.PROTECT_AUDIO &&
+                        buffer && buffer.numberOfChannels > 0) {
+
                         const data = buffer.getChannelData(0);
+
                         if (data && data.length) {
-                            const rnd = makeSeededRandom(FINGERPRINT_SEED + (buffer.length || 0));
+                            const rnd = makeSeededRandom(
+                                FINGERPRINT_SEED + (buffer.length || 0)
+                            );
+
                             for (let i = 0; i < Math.min(100, data.length); i += 10) {
                                 data[i] += (rnd() - 0.5) * 0.0002;
                             }
                         }
                     }
+
                     return buffer;
                 });
             };
+
             makeNative(OfflineAudioContext.prototype, 'startRendering');
         }
+
 
         // WebRTC
         if (CONFIG.BLOCK_WEBRTC && window.RTCPeerConnection) {
@@ -3143,7 +4191,7 @@
                     <!-- Правая часть: Меню -->
                     <div style="position: relative;">
                         <!-- Новая SVG-иконка с узкими полосками -->
-                        <button id="pm-menu-btn" class="pm-has-tooltip" data-tooltip="Меню" style="background: rgba(50,50,70,0.4); color: #67b3ff; border: none; cursor: pointer; border-radius: 4px; width: 24px; height: 24px; display: flex; justify-content: center; align-items: center; padding: 0;">
+                        <button id="pm-menu-btn" class="pm-has-tooltip" data-tooltip="Лог" style="background: rgba(50,50,70,0.4); color: #67b3ff; border: none; cursor: pointer; border-radius: 4px; width: 24px; height: 24px; display: flex; justify-content: center; align-items: center; padding: 0;">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                                 <line x1="4" y1="6" x2="20" y2="6"></line>
                                 <line x1="4" y1="12" x2="20" y2="12"></line>
@@ -3202,6 +4250,8 @@
 
         // ===== ЗАЩИТА ОТ ВЫХОДА ОКНА ЗА ГРАНИЦЫ VIEWPORT =====
         const viewportSafetyGap = 8;
+        // Расстояние, в пределах которого окно магнитно притягивается к краю.
+        const edgeSnapThreshold = 15;
 
         // Если раскрытая панель не помещается по высоте, временно уменьшаем
         // только список логов. currentLogHeight хранит желаемую высоту и позволяет
@@ -3371,6 +4421,19 @@
                 if (newLeft > maxLeft) newLeft = maxLeft;
                 if (newTop < minTop) newTop = minTop;
                 if (newTop > maxTop) newTop = maxTop;
+
+                // Магнитное прилипание к ближайшему краю viewport.
+                if (newLeft - minLeft <= edgeSnapThreshold) {
+                    newLeft = minLeft;
+                } else if (maxLeft - newLeft <= edgeSnapThreshold) {
+                    newLeft = maxLeft;
+                }
+
+                if (newTop - minTop <= edgeSnapThreshold) {
+                    newTop = minTop;
+                } else if (maxTop - newTop <= edgeSnapThreshold) {
+                    newTop = maxTop;
+                }
 
                 main.style.left = newLeft + 'px';
                 main.style.top = newTop + 'px';
@@ -3542,8 +4605,8 @@
             const dateStr = `${pad(now.getDate())}.${pad(now.getMonth() + 1)}.${now.getFullYear()} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
             const safeDateStr = `${pad(now.getDate())}.${pad(now.getMonth() + 1)}.${now.getFullYear()} ${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
 
-            const header = `MAX Blinder v2.03\n— Журнал блокировок ${dateStr} —\n\n` + fullLogHistory.join('\n');
-            const filename = `MAX Blinder v2.03 — Журнал блокировок ${safeDateStr}.txt`;
+            const header = `MAX Blinder v2.04\n— Журнал блокировок ${dateStr} —\n\n` + fullLogHistory.join('\n');
+            const filename = `MAX Blinder v2.04 — Журнал блокировок ${safeDateStr}.txt`;
 
             const blob = new Blob([header], { type: 'text/plain;charset=utf-8' });
             const url = URL.createObjectURL(blob);
